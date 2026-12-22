@@ -185,14 +185,28 @@ class MultiWallEngine:
         params: SimulationParams | None = None,
     ) -> SimulationResult:
         """
-        Pełna symulacja propagacji: zwraca SimulationResult (macierz RSSI + KPI).
+        Pełna symulacja propagacji: zwraca SimulationResult (macierz RSSI + KPI + konflikty kanałow).
+        Dla pasma 2.4 GHz uruchamia automatyczny przydział kanałów {1, 6, 11}.
         """
+        from .channels import ChannelAssigner
+
         params = params or SimulationParams()
         rssi_matrix = self.compute_rssi_matrix(grid_map, transmitters, params)
         kpi = calculate_kpi(grid_map, rssi_matrix, len(transmitters), params)
 
+        if params.frequency_mhz == FrequencyBand.GHZ_2_4:
+            assigner = ChannelAssigner(
+                engine=self,
+                interference_threshold_dbm=params.dead_zone_threshold_dbm
+            )
+            conflicts = assigner.assign(grid_map, transmitters)
+        else:
+            for t in transmitters:
+                t.channel = None
+            conflicts = 0
+
         return SimulationResult(
             rssi_matrix=rssi_matrix,
             kpi=kpi,
-            channel_conflicts=0,
+            channel_conflicts=conflicts,
         )
