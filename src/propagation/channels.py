@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 import math
-from typing import Sequence
 
-from src.model.contracts import (
+from src.model import (
     FrequencyBand,
     GridMap,
+    MATERIAL_ATTENUATION,
+    MapValidationError,
     Transmitter,
 )
-from .engine import MATERIAL_ATTENUATION_DB, MultiWallEngine
+from .engine import MultiWallEngine
 
 CHANNELS_2_4_GHZ: tuple[int, ...] = (1, 6, 11)
 DEFAULT_INTERFERENCE_THRESHOLD_DBM = -85.0
@@ -17,7 +19,7 @@ DEFAULT_INTERFERENCE_THRESHOLD_DBM = -85.0
 class ChannelAssigner:
     """
     Automatyczny przydział niepokrywających się kanałów 2.4 GHz {1, 6, 11}
-    metodą zachłannego kolorowania grafu kolizji.
+    metodą zachłannego kolorowania grafu kolizji (Welsh-Powell).
     """
 
     def __init__(
@@ -40,7 +42,7 @@ class ChannelAssigner:
     ) -> float:
         """
         Oblicza moc sygnału [dBm] odbieranego w pozycji nadajnika `target`
-        od nadajnika `source` w paśmie 2.4 GHz.
+        od nadajnika `source` w paśmie 2.4 GHz (z uwzględnieniem ścian i stropów).
         """
         matrix_3d, _ = self.engine._as_3d(grid_map.matrix)
         num_floors, height, width = matrix_3d.shape
@@ -53,12 +55,12 @@ class ChannelAssigner:
             ("docelowego", target.x, target.y, dst_z),
         ):
             if not (0 <= x < width and 0 <= y < height and 0 <= z < num_floors):
-                raise ValueError(
-                    f"Współrzędne nadajnika {label} ({x}, {y}, {z}) poza granicami mapy."
+                raise MapValidationError(
+                    f"Współrzędne nadajnika {label} ({x}, {y}, z={z}) poza granicami mapy."
                 )
 
         freq_mhz = float(FrequencyBand.GHZ_2_4.value)
-        attenuation_table = MATERIAL_ATTENUATION_DB[FrequencyBand.GHZ_2_4]
+        attenuation_table = MATERIAL_ATTENUATION[FrequencyBand.GHZ_2_4]
         floor_height_m = float(
             getattr(grid_map, "floor_height_m", self.engine.DEFAULT_FLOOR_HEIGHT_M)
         )
@@ -115,11 +117,16 @@ class ChannelAssigner:
         self,
         grid_map: GridMap,
         transmitters: Sequence[Transmitter],
+        *,
+        validate: bool = True,
     ) -> int:
         """
         Przydziela kanały z puli {1, 6, 11} bezpośrednio do pola `tx.channel`
         oraz zwraca liczbę nierozwiązywalnych konfliktów kanałowych.
         """
+        if validate:
+            self.engine.validate_inputs(grid_map, transmitters)
+
         n = len(transmitters)
         if n == 0:
             return 0
