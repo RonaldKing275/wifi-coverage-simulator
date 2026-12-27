@@ -1,36 +1,30 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 import math
-from typing import Sequence
 import numpy as np
 
-from src.model.contracts import (
+from src.model import (
     AggregationMode,
     FrequencyBand,
     GridMap,
+    MATERIAL_ATTENUATION,
+    MAX_GRID_SIZE,
+    MAX_POWER_DBM,
+    MIN_GRID_SIZE,
+    MIN_POWER_DBM,
+    MapValidationError,
     MaterialType,
     SimulationParams,
     SimulationResult,
     Transmitter,
+    VALID_MATERIAL_CODES,
+    is_transmitter_allowed,
+    validate_grid_map,
+    validate_transmitters,
 )
 from .metrics import calculate_kpi
 from .raytracing import bresenham_line_3d
-
-# Tłumienie przegród L_m [dB]
-MATERIAL_ATTENUATION_DB: dict[FrequencyBand, dict[MaterialType, float]] = {
-    FrequencyBand.GHZ_2_4: {
-        MaterialType.AIR: 0.0,
-        MaterialType.GLASS: 3.0,
-        MaterialType.BRICK: 6.0,
-        MaterialType.CONCRETE: 12.0,
-    },
-    FrequencyBand.GHZ_5: {
-        MaterialType.AIR: 0.0,
-        MaterialType.GLASS: 5.0,
-        MaterialType.BRICK: 10.0,
-        MaterialType.CONCRETE: 18.0,
-    },
-}
 
 
 class MultiWallEngine:
@@ -43,6 +37,52 @@ class MultiWallEngine:
     NO_SIGNAL_DBM = -120.0
     DEFAULT_FLOOR_HEIGHT_M = 3.0
     DEFAULT_FLOOR_MATERIAL = MaterialType.CONCRETE
+
+    @staticmethod
+    def _resolve_band(frequency: FrequencyBand | int) -> FrequencyBand:
+        if isinstance(frequency, bool):
+            raise MapValidationError("Nieprawidłowe pasmo częstotliwości.")
+        try:
+            return FrequencyBand(int(frequency))
+        except (ValueError, TypeError) as exc:
+            raise MapValidationError(
+                f"Nieobsługiwane pasmo częstotliwości: {frequency}"
+            ) from exc
+
+    @staticmethod
+    def _as_3d(matrix: np.ndarray) -> tuple[np.ndarray, bool]:
+        if matrix.ndim == 2:
+            return matrix[np.newaxis, :, :], True
+        if matrix.ndim == 3:
+            return matrix, False
+        raise MapValidationError(
+            f"Macierz mapy musi być 2D lub 3D, otrzymano {matrix.ndim}D."
+        )
+
+    def validate_inputs(
+        self,
+        grid_map: GridMap,
+        transmitters: Sequence[Transmitter],
+    ) -> None:
+        """
+        Dla 2D deleguje pełną walidację do src.model.validation.
+        Dla 3D sprawdza tylko granice indeksów (do czasu rozszerzenia src/model o 3D).
+        """
+        matrix_3d, is_2d = self._as_3d(grid_map.matrix)
+        if is_2d:
+            validate_grid_map(grid_map)
+            validate_transmitters(grid_map, list(transmitters))
+            return
+
+        # TODO: usunąć po dodaniu obsługi 3D w src/model/validation.py
+        num_floors, rows, cols = matrix_3d.shape
+        for tx in transmitters:
+            tx_z = int(getattr(tx, "z", 0))
+            if not (0 <= tx.x < cols and 0 <= tx.y < rows and 0 <= tx_z < num_floors):
+                raise MapValidationError(
+                    f"Nadajnik ({tx.x}, {tx.y}, z={tx_z}) poza granicami mapy "
+                    f"{cols}x{rows}x{num_floors}."
+                )
 
     def free_space_loss_db(self, distance_m: float, frequency_mhz: float) -> float:
         # Dla d < 1.0 m przyjmuje się d = 1.0 m
@@ -64,7 +104,7 @@ class MultiWallEngine:
         total_loss = 0.0
         for cx, cy, cz in bresenham_line_3d(x0, y0, z0, x1, y1, z1):
             if cx == x0 and cy == y0 and cz == z0:
-                continue  # pomijamy nadajnika
+                continue  # pomijamy komórkę nadajnika
             material = MaterialType(int(matrix_3d[cz, cy, cx]))
             if material != MaterialType.AIR:
                 total_loss += attenuation_table[material]
@@ -87,7 +127,9 @@ class MultiWallEngine:
             return 0.0
 
         low, high = (z0, z1) if z0 < z1 else (z1, z0)
-        floor_materials: Sequence[int] | None = getattr(grid_map, "floor_materials", None)
+        floor_materials: Sequence[int] | None = getattr(
+            grid_map, "floor_materials", None
+        )
 
         if floor_materials is not None:
             return sum(
@@ -100,32 +142,28 @@ class MultiWallEngine:
         )
         return (high - low) * attenuation_table[single_material]
 
-    @staticmethod
-    def _as_3d(matrix: np.ndarray) -> tuple[np.ndarray, bool]:
-        if matrix.ndim == 2:
-            return matrix[np.newaxis, :, :], True
-        if matrix.ndim == 3:
-            return matrix, False
-        raise ValueError(f"Macierz mapy musi być 2D lub 3D, otrzymano ndim={matrix.ndim}")
-
     def simulate_single_transmitter(
         self,
         grid_map: GridMap,
         tx: Transmitter,
         params: SimulationParams,
+        *,
+        validate: bool = True,
     ) -> np.ndarray:
         """Wyznacza macierz RSSI [dBm] dla pojedynczego nadajnika (2D lub 3D)."""
+        if validate:
+            self.validate_inputs(grid_map, [tx])
+
         matrix_3d, is_2d = self._as_3d(grid_map.matrix)
         num_floors, height, width = matrix_3d.shape
 
-        band = params.frequency_mhz
+        band = self._resolve_band(params.frequency_mhz)
         freq_mhz = float(band.value)
-        attenuation_table = MATERIAL_ATTENUATION_DB[band]
-        floor_height_m = float(getattr(grid_map, "floor_height_m", self.DEFAULT_FLOOR_HEIGHT_M))
+        attenuation_table = MATERIAL_ATTENUATION[band]
+        floor_height_m = float(
+            getattr(grid_map, "floor_height_m", self.DEFAULT_FLOOR_HEIGHT_M)
+        )
         tx_z = int(getattr(tx, "z", 0))
-
-        if not (0 <= tx_z < num_floors):
-            raise ValueError(f"Piętro nadajnika z={tx_z} poza zakresem [0, {num_floors - 1}]")
 
         rssi_3d = np.empty((num_floors, height, width), dtype=np.float64)
 
@@ -152,18 +190,24 @@ class MultiWallEngine:
         grid_map: GridMap,
         transmitters: Sequence[Transmitter],
         params: SimulationParams | None = None,
+        *,
+        validate: bool = True,
     ) -> np.ndarray:
         """
         Wyznacza wynikową macierz RSSI [dBm] (2D lub 3D) z agregacją MAX lub SUM.
         """
         params = params or SimulationParams()
-        self._as_3d(grid_map.matrix)  # walidacja wymiaru
+        self._resolve_band(params.frequency_mhz)
+        if validate:
+            self.validate_inputs(grid_map, transmitters)
+        else:
+            self._as_3d(grid_map.matrix)
 
         if not transmitters:
             return np.full(grid_map.matrix.shape, self.NO_SIGNAL_DBM, dtype=np.float64)
 
         maps = [
-            self.simulate_single_transmitter(grid_map, tx, params)
+            self.simulate_single_transmitter(grid_map, tx, params, validate=False)
             for tx in transmitters
         ]
         stacked = np.stack(maps, axis=0)
@@ -191,18 +235,18 @@ class MultiWallEngine:
         from .channels import ChannelAssigner
 
         params = params or SimulationParams()
-        rssi_matrix = self.compute_rssi_matrix(grid_map, transmitters, params)
+        band = self._resolve_band(params.frequency_mhz)
+        rssi_matrix = self.compute_rssi_matrix(
+            grid_map, transmitters, params, validate=True
+        )
         kpi = calculate_kpi(grid_map, rssi_matrix, len(transmitters), params)
 
-        if params.frequency_mhz == FrequencyBand.GHZ_2_4:
-            assigner = ChannelAssigner(
-                engine=self,
-                interference_threshold_dbm=params.dead_zone_threshold_dbm
-            )
-            conflicts = assigner.assign(grid_map, transmitters)
+        if band == FrequencyBand.GHZ_2_4:
+            assigner = ChannelAssigner(engine=self)
+            conflicts = assigner.assign(grid_map, transmitters, validate=False)
         else:
-            for t in transmitters:
-                t.channel = None
+            for tx in transmitters:
+                tx.channel = None
             conflicts = 0
 
         return SimulationResult(
