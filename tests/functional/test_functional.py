@@ -70,7 +70,7 @@ def test_e2e_band_channels_and_aggregation_behavior():
     engine = MultiWallEngine()
     grid_map, _ = MapRepository.load(MAPS_DIR / "zelbet.json")
     txs = [
-        Transmitter(x=4, y=4, power_dbm=20.0),
+        Transmitter(x=3, y=3, power_dbm=20.0),
         Transmitter(x=18, y=18, power_dbm=20.0),
     ]
 

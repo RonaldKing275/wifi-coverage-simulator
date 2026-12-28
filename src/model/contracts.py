@@ -4,6 +4,9 @@ from typing import Optional
 import numpy as np
 
 GRID_SIZE = 24
+MIN_FLOORS = 1
+MAX_FLOORS = 10
+DEFAULT_FLOOR_HEIGHT_M = 3.0
 
 
 class MaterialType(IntEnum):
@@ -30,6 +33,7 @@ class Transmitter:
     power_dbm: float = 20.0
     frequency_mhz: FrequencyBand = FrequencyBand.GHZ_2_4
     channel: Optional[int] = None
+    z: int = 0
 
 
 @dataclass
@@ -39,6 +43,17 @@ class GridMap:
     )
     cell_size_m: float = 0.5
     name: str = "Nowa mapa"
+    floor_height_m: float = DEFAULT_FLOOR_HEIGHT_M
+    floor_material: MaterialType = MaterialType.CONCRETE
+    floor_materials: Optional[list[MaterialType | int]] = None
+
+    @property
+    def num_floors(self) -> int:
+        return 1 if self.matrix.ndim == 2 else int(self.matrix.shape[0])
+
+    @property
+    def is_3d(self) -> bool:
+        return self.matrix.ndim == 3
 
 
 @dataclass
@@ -61,7 +76,7 @@ class CoverageKPI:
 
 @dataclass
 class SimulationResult:
-    rssi_matrix: np.ndarray   # macierz 24x24 (float, wartości w dBm)
+    rssi_matrix: np.ndarray   # macierz 2D (H, W) lub 3D (F, H, W) w dBm
     kpi: CoverageKPI
     channel_conflicts: int = 0
 
